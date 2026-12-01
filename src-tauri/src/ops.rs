@@ -249,9 +249,15 @@ pub fn sftp_rm(host: &Host, path: &str, is_dir: bool) -> Result<(), String> {
 
 // --- Server ops via SSH one-shot ---
 
+pub struct ExecOut {
+    pub stdout: String,
+    pub stderr: String,
+    pub code: Option<u32>,
+}
+
 /// Esegue uno script bash sul server via ssh non-interattivo.
-/// Restituisce stdout; errore se exit != 0 o timeout.
-pub fn ssh_exec(host: &Host, script: &str, timeout_secs: u64) -> Result<String, String> {
+/// Lo script va su stdin a `sh -s` → indipendente dalla login shell remota.
+pub fn ssh_exec_full(host: &Host, script: &str, timeout_secs: u64) -> Result<ExecOut, String> {
     let mut args = pty::ssh_args_for(host);
     let host_arg = args.pop(); // l'hostname è l'ultimo argomento
     let mut cmd = Command::new("/usr/bin/ssh");
@@ -263,7 +269,7 @@ pub fn ssh_exec(host: &Host, script: &str, timeout_secs: u64) -> Result<String, 
     if let Some(h) = host_arg {
         cmd.arg(h);
     }
-    cmd.arg("sh -s"); // script via stdin → indipendente dalla login shell remota
+    cmd.arg("sh -s");
     if store::keychain_get(&host.id).is_some() && host.auth_method != "agent" {
         cmd.env("SSH_ASKPASS", pty::askpass_path_pub());
         cmd.env("SSH_ASKPASS_REQUIRE", "force");
@@ -282,7 +288,7 @@ pub fn ssh_exec(host: &Host, script: &str, timeout_secs: u64) -> Result<String, 
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
                 let mut out = String::new();
                 let mut err = String::new();
                 if let Some(mut o) = child.stdout.take() {
@@ -293,10 +299,11 @@ pub fn ssh_exec(host: &Host, script: &str, timeout_secs: u64) -> Result<String, 
                     use std::io::Read;
                     let _ = e.read_to_string(&mut err);
                 }
-                if out.is_empty() && !err.is_empty() {
-                    return Err(err.trim().lines().last().unwrap_or("errore ssh").to_string());
-                }
-                return Ok(out);
+                return Ok(ExecOut {
+                    stdout: out,
+                    stderr: err,
+                    code: status.code().map(|c| c as u32),
+                });
             }
             Ok(None) => {
                 if std::time::Instant::now() > deadline {
@@ -308,6 +315,15 @@ pub fn ssh_exec(host: &Host, script: &str, timeout_secs: u64) -> Result<String, 
             Err(e) => return Err(e.to_string()),
         }
     }
+}
+
+/// Variante semplice: solo stdout, errore se stdout vuoto e stderr pieno.
+pub fn ssh_exec(host: &Host, script: &str, timeout_secs: u64) -> Result<String, String> {
+    let r = ssh_exec_full(host, script, timeout_secs)?;
+    if r.stdout.is_empty() && !r.stderr.is_empty() {
+        return Err(r.stderr.trim().lines().last().unwrap_or("errore ssh").to_string());
+    }
+    Ok(r.stdout)
 }
 
 /// Quoting shell: racchiude in '…' con escaping delle virgolette singole.
@@ -735,6 +751,223 @@ fn dirs_home_path() -> PathBuf {
 /// Scrive testo su file scelto dall'utente (export sessione).
 pub fn write_text_file(path: &str, contents: &str) -> Result<(), String> {
     std::fs::write(path, contents).map_err(|e| e.to_string())
+}
+
+// --- Database (phpMyAdmin-lite via mysql remoto su SSH) ---
+
+/// Frammento shell che invoca mysql con le credenziali giuste:
+/// Plesk → admin + /etc/psa/.psa.shadow; altrimenti root via socket.
+/// Su MariaDB `mysql` è un alias deprecato che inquina stderr: si usa
+/// `mariadb` se presente. Frammento condiviso che definisce $MY.
+const MYSQL_PICK: &str =
+    "MY=$(command -v mariadb 2>/dev/null || command -v mysql)";
+
+/// stderr "informativo" da ignorare (deprecation MariaDB ecc.): la query
+/// fallisce solo se resta altro o il code è != 0.
+fn clean_mysql_stderr(stderr: &str) -> String {
+    stderr
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.contains("Deprecated program name")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn mysql_line(db: &str, tail: &str) -> String {
+    let dbopt = if db.is_empty() {
+        String::new()
+    } else {
+        format!(" -D {}", shq(db))
+    };
+    format!(
+        "{MYSQL_PICK}; PW=$(cat /etc/psa/.psa.shadow 2>/dev/null); if [ -n \"$PW\" ]; then $MY -uadmin -p\"$PW\"{dbopt} -B{tail}; else $MY -uroot{dbopt} -B{tail} 2>/dev/null; fi"
+    )
+}
+
+fn wrap_mysql(host: &Host, db: &str, tail: &str) -> String {
+    sudo_or_direct(host, &mysql_line(db, tail))
+}
+
+pub fn db_databases(host: &Host) -> Result<Vec<String>, String> {
+    let script = wrap_mysql(host, "", " -N -e 'SHOW DATABASES'");
+    let r = ssh_exec_full(host, &script, 20)?;
+    let dbs: Vec<String> = r
+        .stdout
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if dbs.is_empty() {
+        let se = clean_mysql_stderr(&r.stderr);
+        return Err(format!(
+            "nessun database — {}",
+            se.lines().last().unwrap_or("mysql non raggiungibile?")
+        ));
+    }
+    Ok(dbs)
+}
+
+pub fn db_tables(host: &Host, db: &str) -> Result<Vec<String>, String> {
+    let _ = safe_name(db)?;
+    let script = wrap_mysql(host, db, " -N -e 'SHOW TABLES'");
+    let out = ssh_exec(host, &script, 20)?;
+    Ok(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+}
+
+/// DDL di tutte le tabelle (contesto per l'AI e vista struttura).
+pub fn db_schema(host: &Host, db: &str) -> Result<String, String> {
+    let _ = safe_name(db)?;
+    let dbq = shq(db);
+    let inner = format!(
+        r#"{MYSQL_PICK}
+PW=$(cat /etc/psa/.psa.shadow 2>/dev/null)
+m() {{ if [ -n "$PW" ]; then $MY -uadmin -p"$PW" -D {dbq} -B -N "$@" 2>/dev/null; else $MY -uroot -D {dbq} -B -N "$@" 2>/dev/null; fi; }}
+for t in $(m -e 'SHOW TABLES'); do echo "== $t"; m -e "SHOW CREATE TABLE $t" | tail -n +2; done"#
+    );
+    let script = sudo_or_direct(host, &inner);
+    ssh_exec(host, &script, 60)
+}
+
+#[derive(serde::Serialize)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub info: String,
+    pub error: bool,
+}
+
+/// Esegue SQL arbitrario sul db remoto. Output TSV → colonne + righe.
+pub fn db_query(host: &Host, db: &str, sql: &str) -> Result<QueryResult, String> {
+    let _ = safe_name(db)?;
+    let dbq = shq(db);
+    let inner = format!(
+        r#"{MYSQL_PICK}
+PW=$(cat /etc/psa/.psa.shadow 2>/dev/null)
+if [ -n "$PW" ]; then $MY -uadmin -p"$PW" -D {dbq} -B -e {sqlq} | head -n 402; else $MY -uroot -D {dbq} -B -e {sqlq} | head -n 402; fi"#,
+        sqlq = shq(sql)
+    );
+    let script = sudo_or_direct(host, &inner);
+    let r = ssh_exec_full(host, &script, 60)?;
+    let mut lines = r.stdout.lines();
+    let columns: Vec<String> = lines
+        .next()
+        .map(|l| l.split('\t').map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+    let rows: Vec<Vec<String>> = lines
+        .take(400)
+        .map(|l| l.split('\t').map(|s| s.to_string()).collect())
+        .collect();
+    let err_line = clean_mysql_stderr(&r.stderr)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let failed = r.code.unwrap_or(0) != 0 || !err_line.is_empty();
+    let n = rows.len();
+    Ok(QueryResult {
+        columns: if failed { vec![] } else { columns },
+        rows: if failed { vec![] } else { rows },
+        info: if failed {
+            err_line
+        } else if n == 0 {
+            "eseguita (nessun risultato)".into()
+        } else {
+            format!("{n} righe{}", if n >= 400 { " (troncate)" } else { "" })
+        },
+        error: failed,
+    })
+}
+
+// --- AI: Claude CLI (auth esistente) o API Anthropic ---
+
+fn claude_bin() -> Option<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    for p in [
+        format!("{home}/.local/bin/claude"),
+        "/opt/homebrew/bin/claude".into(),
+        "/usr/local/bin/claude".into(),
+        "/usr/bin/claude".into(),
+    ] {
+        if std::path::Path::new(&p).exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn claude_available() -> bool {
+    claude_bin().is_some()
+}
+
+pub fn set_api_key(key: &str) -> Result<(), String> {
+    if key.trim().is_empty() {
+        store::keychain_delete("anthropic_api_key");
+        Ok(())
+    } else {
+        store::keychain_set("anthropic_api_key", key.trim())
+    }
+}
+
+fn claude_api(key: &str, prompt: &str) -> Result<String, String> {
+    let body = serde_json::json!({
+        "model": "claude-sonnet-4-5-20250929",
+        "max_tokens": 1024,
+        "messages": [{"role": "user", "content": prompt}]
+    });
+    let out = Command::new("/usr/bin/curl")
+        .args([
+            "-s", "-X", "POST",
+            "https://api.anthropic.com/v1/messages",
+            "-H", &format!("x-api-key: {key}"),
+            "-H", "anthropic-version: 2023-06-01",
+            "-H", "content-type: application/json",
+            "-d", &body.to_string(),
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("risposta API non parsabile: {e}"))?;
+    v["content"][0]["text"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| format!("errore API: {}", &text[..text.len().min(300)]))
+}
+
+/// Genera SQL da linguaggio naturale: schema reale + domanda → Claude.
+pub fn db_ai(host: &Host, db: &str, question: &str) -> Result<String, String> {
+    if question.trim().is_empty() {
+        return Err("domanda vuota".into());
+    }
+    let mut schema = db_schema(host, db).unwrap_or_default();
+    if schema.len() > 14000 {
+        schema.truncate(14000);
+        schema.push_str("\n-- (schema troncato)");
+    }
+    let prompt = format!(
+        "Sei un generatore di query SQL per MySQL/MariaDB. Database: `{db}`.\n\nSchema:\n{schema}\n\nRichiesta dell'utente: {question}\n\nRispondi SOLO con la query SQL pronta all'esecuzione: una sola statement, niente markdown, niente spiegazioni. Se la richiesta è ambigua fai la scelta più ragionevole."
+    );
+    if let Some(bin) = claude_bin() {
+        let out = Command::new(bin)
+            .arg("-p")
+            .arg(&prompt)
+            .output()
+            .map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !text.is_empty() {
+            return Ok(text);
+        }
+        let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !e.is_empty() {
+            return Err(format!("claude: {e}"));
+        }
+    }
+    if let Some(key) = store::keychain_get("anthropic_api_key") {
+        return claude_api(&key, &prompt);
+    }
+    Err("claude CLI non trovato — salva una API key Anthropic nelle Impostazioni".into())
 }
 
 // --- Tunnel standalone (ssh -N con -L/-R) ---

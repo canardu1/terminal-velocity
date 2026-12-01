@@ -379,6 +379,7 @@ $("#ctxMenu").addEventListener("click", async (e) => {
     case "connect": openSession(host); break;
     case "sftp": openSftp(host); break;
     case "server": openServerPanel(host); break;
+    case "db": openDb(host); break;
     case "tunnel": {
       const existing = tunnels.get(host.id);
       if (existing) {
@@ -744,7 +745,7 @@ function renderTabs() {
 
 function updateTabTools() {
   const has = sessions.size > 0;
-  for (const id of ["#btnSplit", "#btnBroadcast", "#btnSftp", "#btnFind", "#btnSrv", "#btnExport"]) {
+  for (const id of ["#btnSplit", "#btnBroadcast", "#btnSftp", "#btnFind", "#btnSrv", "#btnDb", "#btnExport"]) {
     $(id).classList.toggle("hidden", !has);
   }
   $("#btnBroadcast").classList.toggle("on", broadcastOn);
@@ -1126,6 +1127,10 @@ $("#btnSftp").addEventListener("click", () => {
   const s = sessions.get(activeSession);
   if (s) openSftp(s.host);
 });
+$("#btnDb").addEventListener("click", () => {
+  const s = sessions.get(activeSession);
+  if (s) openDb(s.host);
+});
 $("#sftpMkdir").addEventListener("click", async () => {
   const name = prompt("Nome cartella:");
   if (!name) return;
@@ -1166,6 +1171,97 @@ sftpListEl.addEventListener("drop", async (e) => {
   const files = [...e.dataTransfer.files].map(f => f.path ?? f.name).filter(Boolean);
   if (files.length) await sftpUploadFiles(files);
 });
+
+// ---------- Database ----------
+let dbHost = null;
+let dbCurrent = "";
+const dbSetStatus = (() => {
+  const el = () => $("#dbStatus");
+  return (msg, busy = false, err = false) => {
+    el().textContent = msg;
+    el().className = "sftp-status" + (busy ? " busy" : "") + (err ? " err" : "");
+  };
+})();
+
+async function openDb(host) {
+  dbHost = host;
+  $("#dbHostName").textContent = host.name || host.hostname;
+  $("#dbModal").classList.remove("hidden");
+  $("#dbTables").innerHTML = "";
+  $("#dbResult").innerHTML = '<div class="empty">Scegli un database</div>';
+  dbSetStatus("Leggo i database…", true);
+  try {
+    const dbs = await invoke("db_databases", { host });
+    $("#dbSelect").innerHTML = dbs.map(d => `<option>${escapeHtml(d)}</option>`).join("");
+    dbCurrent = dbs[0] || "";
+    dbSetStatus(`${dbs.length} database trovati`);
+    if (dbCurrent) dbLoadTables();
+  } catch (e) { dbSetStatus("Errore: " + e, false, true); }
+}
+
+async function dbLoadTables() {
+  dbCurrent = $("#dbSelect").value;
+  $("#dbTables").innerHTML = "";
+  dbSetStatus("Leggo le tabelle…", true);
+  try {
+    const tables = await invoke("db_tables", { host: dbHost, db: dbCurrent });
+    $("#dbTables").innerHTML = tables.map(t =>
+      `<div class="db-table" data-t="${escapeHtml(t)}">${escapeHtml(t)}</div>`).join("");
+    $$("#dbTables .db-table").forEach(el => el.addEventListener("click", () => {
+      $("#dbQuery").value = `SELECT * FROM \`${el.dataset.t}\` LIMIT 200;`;
+      dbRun();
+    }));
+    dbSetStatus(`${tables.length} tabelle in ${dbCurrent}`);
+  } catch (e) { dbSetStatus("Errore: " + e, false, true); }
+}
+$("#dbSelect").addEventListener("change", dbLoadTables);
+
+async function dbRun() {
+  const sql = $("#dbQuery").value.trim();
+  if (!sql || !dbCurrent) return;
+  const res = $("#dbResult");
+  res.innerHTML = '<div class="empty">esecuzione…</div>';
+  dbSetStatus("Query in corso…", true);
+  try {
+    const r = await invoke("db_query", { host: dbHost, db: dbCurrent, sql });
+    $("#dbInfo").textContent = r.info;
+    if (r.error) {
+      res.innerHTML = `<div class="empty" style="color:var(--danger)">${escapeHtml(r.info)}</div>`;
+      dbSetStatus("Errore SQL", false, true);
+      return;
+    }
+    if (!r.rows.length) {
+      res.innerHTML = `<div class="empty">${escapeHtml(r.info)}</div>`;
+    } else {
+      res.innerHTML = `<table><tr>${r.columns.map(c => `<th>${escapeHtml(c)}</th>`).join("")}</tr>` +
+        r.rows.map(row => `<tr>${row.map(c => `<td title="${escapeHtml(c)}">${escapeHtml(c)}</td>`).join("")}</tr>`).join("") +
+        `</table>`;
+    }
+    dbSetStatus("");
+  } catch (e) { dbSetStatus("Errore: " + e, false, true); }
+}
+$("#dbRun").addEventListener("click", dbRun);
+$("#dbQuery").addEventListener("keydown", (e) => {
+  if (e.metaKey && e.key === "Enter") { e.preventDefault(); dbRun(); }
+});
+
+$("#dbAiGo").addEventListener("click", async () => {
+  const q = $("#dbAiInput").value.trim();
+  if (!q || !dbCurrent) return;
+  dbSetStatus("Claude sta scrivendo la query…", true);
+  $("#dbAiGo").disabled = true;
+  try {
+    const sql = await invoke("db_ai", { host: dbHost, db: dbCurrent, question: q });
+    // pulizia: toglie eventuali fence markdown
+    $("#dbQuery").value = sql.replace(/```sql|```/g, "").trim();
+    dbSetStatus("Query generata — revisiona e premi Esegui");
+  } catch (e) { dbSetStatus("Errore AI: " + e, false, true); }
+  $("#dbAiGo").disabled = false;
+});
+$("#dbAiInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("#dbAiGo").click();
+});
+$("#dbClose").addEventListener("click", () => $("#dbModal").classList.add("hidden"));
 
 // ---------- Pannello server ----------
 let srvHost = null;
@@ -1499,6 +1595,9 @@ $("#settingsSave").addEventListener("click", async () => {
     group_themes: groupThemes,
   };
   await invoke("save_settings", { settings });
+  const apikey = $("#st_apikey").value.trim();
+  if (apikey) await invoke("set_api_key", { key: apikey }).catch(() => {});
+  $("#st_apikey").value = "";
   applySettings();
   $("#settingsModal").classList.add("hidden");
 });

@@ -405,6 +405,43 @@ fn write_text_file(path: String, contents: String) -> Result<(), String> {
     ops::write_text_file(&path, &contents)
 }
 
+// --- Database / AI ---
+
+#[tauri::command]
+fn db_databases(host: Host) -> Result<Vec<String>, String> {
+    ops::db_databases(&host)
+}
+
+#[tauri::command]
+fn db_tables(host: Host, db: String) -> Result<Vec<String>, String> {
+    ops::db_tables(&host, &db)
+}
+
+#[tauri::command]
+fn db_schema(host: Host, db: String) -> Result<String, String> {
+    ops::db_schema(&host, &db)
+}
+
+#[tauri::command]
+fn db_query(host: Host, db: String, sql: String) -> Result<ops::QueryResult, String> {
+    ops::db_query(&host, &db, &sql)
+}
+
+#[tauri::command]
+fn db_ai(host: Host, db: String, question: String) -> Result<String, String> {
+    ops::db_ai(&host, &db, &question)
+}
+
+#[tauri::command]
+fn claude_available() -> bool {
+    ops::claude_available()
+}
+
+#[tauri::command]
+fn set_api_key(key: String) -> Result<(), String> {
+    ops::set_api_key(&key)
+}
+
 // --- Tunnel ---
 
 #[tauri::command]
@@ -521,6 +558,13 @@ fn main() {
             known_hosts_list,
             known_hosts_delete,
             write_text_file,
+            db_databases,
+            db_tables,
+            db_schema,
+            db_query,
+            db_ai,
+            claude_available,
+            set_api_key,
             tunnel_start,
             tunnel_stop,
             tunnel_alive,

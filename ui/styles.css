@@ -652,6 +652,60 @@ html[data-bright="3"] .term-grid { filter: brightness(1.18); }
 .group-head.collapsed .caret { transform: rotate(-90deg); }
 .group-items.hidden { display: none; }
 
+/* ---------- Database ---------- */
+.modal-card.db-card { width: 900px; }
+.db-main { display: flex; gap: 12px; height: 460px; }
+.db-side {
+  width: 210px; flex-shrink: 0;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.db-side select {
+  padding: 6px 8px; background: var(--bg-3);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  color: var(--text); font-size: 12px; outline: none; font-family: var(--mono);
+}
+#dbTables {
+  flex: 1; overflow-y: auto;
+  background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.db-table {
+  padding: 5px 10px; font-size: 12px; font-family: var(--mono);
+  cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.db-table:hover { background: rgba(255,176,0,0.08); color: var(--accent-hi); }
+.db-right { flex: 1; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.db-ai { display: flex; gap: 6px; }
+.db-ai input {
+  flex: 1; padding: 7px 10px;
+  background: var(--bg-3); border: 1px solid var(--border-hi); border-radius: var(--radius);
+  color: var(--accent-hi); font-size: 12px; outline: none;
+}
+.db-ai input:focus { border-color: var(--accent); box-shadow: 0 0 12px rgba(255,176,0,0.25); }
+#dbQuery {
+  padding: 10px; resize: none;
+  background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
+  color: var(--text); font-size: 12px; line-height: 1.5; outline: none;
+}
+#dbQuery:focus { border-color: var(--border-hi); }
+.db-qbar { display: flex; align-items: center; gap: 10px; }
+#dbInfo { font-size: 11px; color: var(--text-2); }
+.db-result {
+  flex: 1; overflow: auto;
+  background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.db-result table { border-collapse: collapse; font-size: 11px; font-family: var(--mono); width: 100%; }
+.db-result th {
+  position: sticky; top: 0; background: var(--bg-3); color: var(--accent-hi);
+  text-align: left; padding: 5px 8px; font-weight: 500;
+  border-bottom: 1px solid var(--border-hi); white-space: nowrap;
+}
+.db-result td {
+  padding: 4px 8px; border-bottom: 1px solid rgba(51,37,20,0.4);
+  white-space: nowrap; max-width: 300px; overflow: hidden; text-overflow: ellipsis;
+}
+.db-result tr:hover td { background: rgba(255,176,0,0.05); }
+.db-result .empty { padding: 20px; text-align: center; color: var(--text-2); }
+
 /* ---------- Palette ⌘K ---------- */
 #palette {
   position: fixed; inset: 0;
