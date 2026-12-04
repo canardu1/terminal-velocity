@@ -309,7 +309,8 @@ pub fn askpass_path_pub() -> String {
         }
     }
     // Fallback dev: accanto al progetto
-    format!("{}/src-tauri/resources/askpass.sh", env!("CARGO_MANIFEST_DIR"))
+    // dev (cargo run): CARGO_MANIFEST_DIR è già src-tauri
+    format!("{}/resources/askpass.sh", env!("CARGO_MANIFEST_DIR"))
 }
 
 pub fn write(sessions: &Sessions, id: &str, data: &[u8]) -> Result<(), String> {
@@ -345,4 +346,14 @@ pub fn close(sessions: &Sessions, id: &str) -> Result<(), String> {
 /// Directory dei log di sessione (per "apri cartella log").
 pub fn logs_dir_path() -> PathBuf {
     store::logs_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    /// Fuori dal bundle (.app) il fallback deve puntare a un file che esiste.
+    #[test]
+    fn askpass_path_exists_outside_bundle() {
+        let p = super::askpass_path_pub();
+        assert!(std::path::Path::new(&p).exists(), "askpass non trovato: {p}");
+    }
 }
