@@ -213,6 +213,120 @@ pub fn diff(prev: &Raw, cur: &Raw) -> Sample {
     }
 }
 
+// --- Processo ssh persistente ---
+
+use crate::ops;
+use crate::store::Host;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Stdio};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter};
+
+pub type Monitors = Arc<Mutex<HashMap<String, Child>>>;
+
+pub fn new_monitors() -> Monitors {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+/// Avvia il monitor. Eventi: `monitor:{id}:sample` (Sample), `monitor:{id}:exit` (String).
+pub fn start(app: AppHandle, monitors: &Monitors, host: &Host) -> Result<String, String> {
+    let mut cmd = ops::ssh_command(
+        host,
+        &["-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"],
+    );
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn ssh: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(REMOTE_SCRIPT.as_bytes());
+        // drop → EOF: `sh -s` esegue lo script
+    }
+    let stdout = child.stdout.take().ok_or("stdout ssh mancante")?;
+    let stderr = child.stderr.take().ok_or("stderr ssh mancante")?;
+    let id = uuid::Uuid::new_v4().to_string();
+    monitors
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(id.clone(), child);
+
+    // stderr letto in parallelo: se si riempie la pipe, ssh si blocca
+    let err_buf = Arc::new(Mutex::new(String::new()));
+    let err_thread = {
+        let err_buf = err_buf.clone();
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = BufReader::new(stderr).read_to_string(&mut s);
+            if let Ok(mut b) = err_buf.lock() {
+                *b = s;
+            }
+        })
+    };
+
+    let monitors = monitors.clone();
+    let tid = id.clone();
+    std::thread::spawn(move || {
+        let mut prev: Option<Raw> = None;
+        let mut block: Vec<String> = Vec::new();
+        let mut fatal: Option<String> = None;
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if line.starts_with("@@ERR") {
+                fatal = parse_block(&[line]).err();
+                break;
+            }
+            if line == "@@BEGIN" {
+                block.clear();
+            }
+            let end = line == "@@END";
+            block.push(line);
+            if end {
+                if let Ok(cur) = parse_block(&block) {
+                    if let Some(p) = &prev {
+                        let _ = app.emit(&format!("monitor:{tid}:sample"), diff(p, &cur));
+                    }
+                    prev = Some(cur);
+                }
+                block.clear();
+            }
+        }
+        // fine stream: ripulisci e spiega perché
+        if let Some(mut c) = monitors.lock().ok().and_then(|mut m| m.remove(&tid)) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = err_thread.join();
+        let msg = fatal.unwrap_or_else(|| {
+            let err = err_buf.lock().map(|s| s.clone()).unwrap_or_default();
+            err.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .last()
+                .map(String::from)
+                .unwrap_or_else(|| "Connessione chiusa".into())
+        });
+        let _ = app.emit(&format!("monitor:{tid}:exit"), msg);
+    });
+    Ok(id)
+}
+
+pub fn stop(monitors: &Monitors, id: &str) {
+    let child = monitors.lock().ok().and_then(|mut m| m.remove(id));
+    if let Some(mut c) = child {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+pub fn stop_all(monitors: &Monitors) {
+    let all: Vec<Child> = match monitors.lock() {
+        Ok(mut m) => m.drain().map(|(_, c)| c).collect(),
+        Err(_) => return,
+    };
+    for mut c in all {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

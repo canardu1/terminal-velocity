@@ -4,10 +4,11 @@ mod ops;
 mod pty;
 mod store;
 
+use monitor::{new_monitors, Monitors};
 use ops::{new_tunnels, Tunnels};
 use pty::{new_sessions, Sessions};
 use store::{Host, Settings, Snippet, StoreData};
-use tauri::State;
+use tauri::{Manager, State};
 
 // --- Store commands ---
 
@@ -500,6 +501,21 @@ fn pty_resize(sessions: State<'_, Sessions>, id: String, cols: u16, rows: u16) -
 }
 
 #[tauri::command]
+fn monitor_start(
+    app: tauri::AppHandle,
+    monitors: State<'_, Monitors>,
+    host: Host,
+) -> Result<String, String> {
+    monitor::start(app, &monitors.inner(), &host)
+}
+
+#[tauri::command]
+fn monitor_stop(monitors: State<'_, Monitors>, id: String) -> Result<(), String> {
+    monitor::stop(&monitors.inner(), &id);
+    Ok(())
+}
+
+#[tauri::command]
 fn pty_close(sessions: State<'_, Sessions>, id: String) -> Result<(), String> {
     pty::close(&sessions.inner(), &id)
 }
@@ -510,6 +526,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(new_sessions())
         .manage(new_tunnels())
+        .manage(new_monitors())
         .invoke_handler(tauri::generate_handler![
             get_store,
             save_host,
@@ -569,12 +586,19 @@ fn main() {
             tunnel_start,
             tunnel_stop,
             tunnel_alive,
+            monitor_start,
+            monitor_stop,
             pty_start,
             pty_write,
             pty_write_bytes,
             pty_resize,
             pty_close,
         ])
-        .run(tauri::generate_context!())
-        .expect("errore avvio Termilal");
+        .build(tauri::generate_context!())
+        .expect("errore avvio Termilal")
+        .run(|app, ev| {
+            if let tauri::RunEvent::Exit = ev {
+                monitor::stop_all(&app.state::<Monitors>());
+            }
+        });
 }

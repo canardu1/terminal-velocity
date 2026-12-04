@@ -255,9 +255,9 @@ pub struct ExecOut {
     pub code: Option<u32>,
 }
 
-/// Esegue uno script bash sul server via ssh non-interattivo.
-/// Lo script va su stdin a `sh -s` → indipendente dalla login shell remota.
-pub fn ssh_exec_full(host: &Host, script: &str, timeout_secs: u64) -> Result<ExecOut, String> {
+/// `ssh <opzioni host> <extra_opts> <hostname> sh -s` con askpass/Keychain se serve.
+/// Lo script da eseguire va scritto su stdin dal chiamante.
+pub fn ssh_command(host: &Host, extra_opts: &[&str]) -> Command {
     let mut args = pty::ssh_args_for(host);
     let host_arg = args.pop(); // l'hostname è l'ultimo argomento
     let mut cmd = Command::new("/usr/bin/ssh");
@@ -265,7 +265,8 @@ pub fn ssh_exec_full(host: &Host, script: &str, timeout_secs: u64) -> Result<Exe
         .arg("-o")
         .arg("StrictHostKeyChecking=accept-new")
         .arg("-o")
-        .arg("ConnectTimeout=10");
+        .arg("ConnectTimeout=10")
+        .args(extra_opts);
     if let Some(h) = host_arg {
         cmd.arg(h);
     }
@@ -276,6 +277,13 @@ pub fn ssh_exec_full(host: &Host, script: &str, timeout_secs: u64) -> Result<Exe
         cmd.env("TERMINAL_SECRET_ACCOUNT", &host.id);
         cmd.env("DISPLAY", "termilal:0");
     }
+    cmd
+}
+
+/// Esegue uno script bash sul server via ssh non-interattivo.
+/// Lo script va su stdin a `sh -s` → indipendente dalla login shell remota.
+pub fn ssh_exec_full(host: &Host, script: &str, timeout_secs: u64) -> Result<ExecOut, String> {
+    let mut cmd = ssh_command(host, &[]);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1018,5 +1026,25 @@ pub fn tunnel_alive(tunnels: &Tunnels) -> Vec<String> {
         map.keys().cloned().collect()
     } else {
         vec![]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_command_has_sh_s_and_extra_opts() {
+        let h: Host = serde_json::from_value(serde_json::json!({
+            "id": "t", "name": "t", "hostname": "example.invalid", "auth_method": "agent"
+        }))
+        .unwrap();
+        let cmd = ssh_command(&h, &["-o", "ServerAliveInterval=10"]);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let opt = args.iter().position(|a| a == "ServerAliveInterval=10").expect("extra opt");
+        let host = args.iter().position(|a| a == "example.invalid").expect("hostname");
+        assert!(opt < host, "{args:?}");
+        assert_eq!(args.last().unwrap(), "sh -s");
+        assert!(args.iter().any(|a| a == "ConnectTimeout=10"));
     }
 }
