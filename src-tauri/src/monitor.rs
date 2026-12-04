@@ -1,0 +1,350 @@
+//! Monitor in tempo reale: una connessione ssh persistente che stampa
+//! contatori /proc ogni 2s; qui parsing + calcolo delta.
+
+use serde::Serialize;
+use std::collections::HashMap;
+
+/// Ciclo remoto: è un contratto con `parse_block`.
+pub const REMOTE_SCRIPT: &str = r#"[ -r /proc/stat ] || { echo "@@ERR nolinux"; exit 3; }
+while :; do
+  echo "@@BEGIN"
+  echo "HOST $(hostname)"
+  echo "NPROC $(nproc 2>/dev/null || echo 1)"
+  awk '{print "UPTIME",$1}' /proc/uptime
+  awk '{print "LOAD",$1,$2,$3}' /proc/loadavg
+  head -1 /proc/stat
+  awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{print "MEM",$1,$2}' /proc/meminfo
+  awk 'NR>2{gsub(":"," ");print "NET",$1,$2,$10}' /proc/net/dev
+  df -P -k -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null | awk 'NR>1{m=$6;for(i=7;i<=NF;i++)m=m" "$i;print "DISK",$2,$4,$5,m}'
+  echo "@@PS"
+  cat /proc/[0-9]*/stat 2>/dev/null
+  echo "@@END"
+  sleep 2
+done
+"#;
+
+const PAGE_KB: u64 = 4;
+const TOP_PROCS: usize = 8;
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct MonDisk {
+    pub mount: String,
+    pub size_kb: u64,
+    pub avail_kb: u64,
+    pub used_pct: u8,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct MonProc {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_pct: f64,
+    pub rss_kb: u64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Sample {
+    pub hostname: String,
+    pub uptime_secs: u64,
+    pub load: [f64; 3],
+    pub nproc: u32,
+    pub cpu_pct: f64,
+    pub mem_total_kb: u64,
+    pub mem_avail_kb: u64,
+    pub swap_total_kb: u64,
+    pub swap_free_kb: u64,
+    pub net_rx_bps: f64,
+    pub net_tx_bps: f64,
+    pub disks: Vec<MonDisk>,
+    pub procs: Vec<MonProc>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Raw {
+    pub hostname: String,
+    pub nproc: u32,
+    pub uptime: f64,
+    pub load: [f64; 3],
+    pub cpu_total: u64,
+    pub cpu_idle: u64,
+    pub mem_total_kb: u64,
+    pub mem_avail_kb: u64,
+    pub swap_total_kb: u64,
+    pub swap_free_kb: u64,
+    pub net_rx: u64,
+    pub net_tx: u64,
+    pub disks: Vec<MonDisk>,
+    /// pid → (nome, utime+stime ticks, rss_kb)
+    pub procs: HashMap<u32, (String, u64, u64)>,
+}
+
+fn num<T: std::str::FromStr + Default>(s: Option<&str>) -> T {
+    s.and_then(|x| x.parse().ok()).unwrap_or_default()
+}
+
+fn parse_proc(line: &str) -> Option<(u32, String, u64, u64)> {
+    let open = line.find('(')?;
+    let close = line.rfind(')')?;
+    if close < open {
+        return None;
+    }
+    let pid: u32 = line[..open].trim().parse().ok()?;
+    let name = line[open + 1..close].to_string();
+    let rest: Vec<&str> = line[close + 1..].split_whitespace().collect();
+    let utime: u64 = rest.get(11)?.parse().ok()?;
+    let stime: u64 = rest.get(12)?.parse().ok()?;
+    let rss: u64 = rest.get(21)?.parse().ok()?;
+    Some((pid, name, utime + stime, rss * PAGE_KB))
+}
+
+pub fn parse_block(lines: &[String]) -> Result<Raw, String> {
+    let mut r = Raw { nproc: 1, ..Default::default() };
+    let mut in_ps = false;
+    for line in lines {
+        let l = line.trim_end();
+        if l.starts_with("@@ERR") {
+            return Err("Monitor non supportato: serve un server Linux".into());
+        }
+        match l {
+            "@@BEGIN" | "@@END" => continue,
+            "@@PS" => {
+                in_ps = true;
+                continue;
+            }
+            _ => {}
+        }
+        if in_ps {
+            if let Some((pid, name, ticks, rss)) = parse_proc(l) {
+                r.procs.insert(pid, (name, ticks, rss));
+            }
+            continue;
+        }
+        let mut it = l.split_whitespace();
+        match it.next() {
+            Some("HOST") => r.hostname = it.collect::<Vec<_>>().join(" "),
+            Some("NPROC") => r.nproc = num::<u32>(it.next()).max(1),
+            Some("UPTIME") => r.uptime = num(it.next()),
+            Some("LOAD") => {
+                for i in 0..3 {
+                    r.load[i] = num(it.next());
+                }
+            }
+            Some("cpu") => {
+                let v: Vec<u64> = it.take(8).map(|x| x.parse().unwrap_or(0)).collect();
+                r.cpu_total = v.iter().sum();
+                r.cpu_idle = v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0);
+            }
+            Some("MEM") => {
+                let key = it.next().unwrap_or("");
+                let val: u64 = num(it.next());
+                match key {
+                    "MemTotal:" => r.mem_total_kb = val,
+                    "MemAvailable:" => r.mem_avail_kb = val,
+                    "SwapTotal:" => r.swap_total_kb = val,
+                    "SwapFree:" => r.swap_free_kb = val,
+                    _ => {}
+                }
+            }
+            Some("NET") => {
+                let iface = it.next().unwrap_or("");
+                if iface != "lo" {
+                    let f: Vec<&str> = it.collect();
+                    r.net_rx += num::<u64>(f.first().copied());
+                    r.net_tx += num::<u64>(f.get(8).copied());
+                }
+            }
+            Some("DISK") => {
+                let size_kb = num(it.next());
+                let avail_kb = num(it.next());
+                let used_pct = num(it.next().map(|p| p.trim_end_matches('%')));
+                let mount = it.collect::<Vec<_>>().join(" ");
+                if !mount.is_empty() {
+                    r.disks.push(MonDisk { mount, size_kb, avail_kb, used_pct });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(r)
+}
+
+pub fn diff(prev: &Raw, cur: &Raw) -> Sample {
+    let elapsed = cur.uptime - prev.uptime;
+    let rate = |a: u64, b: u64| if elapsed > 0.0 { b.saturating_sub(a) as f64 / elapsed } else { 0.0 };
+    let d_total = cur.cpu_total.saturating_sub(prev.cpu_total);
+    let d_idle = cur.cpu_idle.saturating_sub(prev.cpu_idle);
+    let cpu_pct = if d_total > 0 {
+        100.0 * (1.0 - d_idle as f64 / d_total as f64)
+    } else {
+        0.0
+    };
+    let core_ticks = d_total as f64 / cur.nproc.max(1) as f64;
+    let mut procs: Vec<MonProc> = cur
+        .procs
+        .iter()
+        .filter_map(|(pid, (name, ticks, rss))| {
+            let (_, pticks, _) = prev.procs.get(pid)?;
+            let d = ticks.saturating_sub(*pticks) as f64;
+            let cpu_pct = if core_ticks > 0.0 { d / core_ticks * 100.0 } else { 0.0 };
+            Some(MonProc { pid: *pid, name: name.clone(), cpu_pct, rss_kb: *rss })
+        })
+        .collect();
+    procs.sort_by(|a, b| {
+        b.cpu_pct
+            .partial_cmp(&a.cpu_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.rss_kb.cmp(&a.rss_kb))
+    });
+    procs.truncate(TOP_PROCS);
+    Sample {
+        hostname: cur.hostname.clone(),
+        uptime_secs: cur.uptime as u64,
+        load: cur.load,
+        nproc: cur.nproc,
+        cpu_pct: cpu_pct.clamp(0.0, 100.0),
+        mem_total_kb: cur.mem_total_kb,
+        mem_avail_kb: cur.mem_avail_kb,
+        swap_total_kb: cur.swap_total_kb,
+        swap_free_kb: cur.swap_free_kb,
+        net_rx_bps: rate(prev.net_rx, cur.net_rx),
+        net_tx_bps: rate(prev.net_tx, cur.net_tx),
+        disks: cur.disks.clone(),
+        procs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ps_line(pid: u32, name: &str, utime: u64, stime: u64, rss_pages: u64) -> String {
+        // dopo ')' : state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime ...
+        let mut rest: Vec<String> = vec!["S".into()];
+        for _ in 0..10 {
+            rest.push("0".into());
+        }
+        rest.push(utime.to_string()); // [11]
+        rest.push(stime.to_string()); // [12]
+        for _ in 13..21 {
+            rest.push("0".into());
+        }
+        rest.push(rss_pages.to_string()); // [21]
+        rest.push("0".into());
+        format!("{pid} ({name}) {}", rest.join(" "))
+    }
+
+    fn block(total: u64, idle: u64, rx: u64, tx: u64, uptime: f64, ps: &[String]) -> Vec<String> {
+        // cpu: user nice system idle iowait irq softirq steal guest guest_nice
+        // total = somma primi 8; idle+iowait = idle (iowait 0)
+        let user = total - idle;
+        let mut v: Vec<String> = vec![
+            "@@BEGIN".into(),
+            "HOST web01".into(),
+            "NPROC 4".into(),
+            format!("UPTIME {uptime}"),
+            "LOAD 0.42 0.38 0.35".into(),
+            format!("cpu  {user} 0 0 {idle} 0 0 0 0 0 0"),
+            "MEM MemTotal: 8000000".into(),
+            "MEM MemAvailable: 2000000".into(),
+            "MEM SwapTotal: 1000000".into(),
+            "MEM SwapFree: 800000".into(),
+            "NET lo 999999 0 0 0 0 0 0 0 999999 0".into(),
+            format!("NET eth0 {rx} 0 0 0 0 0 0 0 {tx} 0"),
+            "DISK 52428800 7130317 86% /".into(),
+            "DISK 1000 500 50% /mnt/My Disk".into(),
+            "@@PS".into(),
+        ];
+        v.extend(ps.iter().cloned());
+        v.push("@@END".into());
+        v
+    }
+
+    #[test]
+    fn parse_basic_fields() {
+        let r = parse_block(&block(1000, 800, 0, 0, 100.0, &[])).unwrap();
+        assert_eq!(r.hostname, "web01");
+        assert_eq!(r.nproc, 4);
+        assert_eq!(r.load, [0.42, 0.38, 0.35]);
+        assert_eq!(r.mem_total_kb, 8000000);
+        assert_eq!(r.mem_avail_kb, 2000000);
+        assert_eq!(r.swap_total_kb, 1000000);
+        assert_eq!(r.swap_free_kb, 800000);
+        assert_eq!(r.cpu_total, 1000);
+        assert_eq!(r.cpu_idle, 800);
+        assert_eq!(r.uptime, 100.0);
+    }
+
+    #[test]
+    fn parse_net_skips_lo() {
+        let r = parse_block(&block(1000, 800, 1234, 567, 100.0, &[])).unwrap();
+        assert_eq!(r.net_rx, 1234);
+        assert_eq!(r.net_tx, 567);
+    }
+
+    #[test]
+    fn parse_disk_mount_with_spaces() {
+        let r = parse_block(&block(1000, 800, 0, 0, 100.0, &[])).unwrap();
+        assert_eq!(r.disks.len(), 2);
+        assert_eq!(r.disks[0].mount, "/");
+        assert_eq!(r.disks[0].used_pct, 86);
+        assert_eq!(r.disks[0].size_kb, 52428800);
+        assert_eq!(r.disks[0].avail_kb, 7130317);
+        assert_eq!(r.disks[1].mount, "/mnt/My Disk");
+    }
+
+    #[test]
+    fn parse_proc_name_with_spaces() {
+        let ps = vec![ps_line(812, "php-fpm: pool www", 10, 5, 100), "garbage".into()];
+        let r = parse_block(&block(1000, 800, 0, 0, 100.0, &ps)).unwrap();
+        let p = &r.procs[&812];
+        assert_eq!(p.0, "php-fpm: pool www");
+        assert_eq!(p.1, 15);
+        assert_eq!(p.2, 400);
+        assert_eq!(r.procs.len(), 1);
+    }
+
+    #[test]
+    fn parse_err_line() {
+        let e = parse_block(&["@@ERR nolinux".to_string()]).unwrap_err();
+        assert!(e.contains("Linux"), "{e}");
+    }
+
+    #[test]
+    fn diff_cpu_and_net() {
+        let a = parse_block(&block(1000, 800, 1000, 0, 100.0, &[])).unwrap();
+        let b = parse_block(&block(2000, 1300, 5000, 0, 102.0, &[])).unwrap();
+        let s = diff(&a, &b);
+        assert_eq!(s.cpu_pct, 50.0);
+        assert_eq!(s.net_rx_bps, 2000.0);
+        assert_eq!(s.hostname, "web01");
+        assert_eq!(s.uptime_secs, 102);
+        assert_eq!(s.disks.len(), 2);
+    }
+
+    #[test]
+    fn diff_counter_reset_is_zero() {
+        let a = parse_block(&block(1000, 800, 5000, 0, 100.0, &[])).unwrap();
+        let b = parse_block(&block(2000, 1300, 100, 0, 102.0, &[])).unwrap();
+        assert_eq!(diff(&a, &b).net_rx_bps, 0.0);
+    }
+
+    #[test]
+    fn diff_proc_cpu_top() {
+        let a = parse_block(&block(1000, 800, 0, 0, 100.0, &[
+            ps_line(1, "busy", 100, 0, 10),
+            ps_line(2, "idle", 50, 0, 20),
+        ]))
+        .unwrap();
+        let b = parse_block(&block(2000, 1300, 0, 0, 102.0, &[
+            ps_line(1, "busy", 200, 25, 10),
+            ps_line(2, "idle", 50, 0, 20),
+            ps_line(3, "new", 999, 0, 30),
+        ]))
+        .unwrap();
+        let s = diff(&a, &b);
+        assert_eq!(s.procs[0].pid, 1);
+        assert_eq!(s.procs[0].cpu_pct, 50.0);
+        assert_eq!(s.procs[0].rss_kb, 40);
+        assert!(s.procs.iter().all(|p| p.pid != 3));
+    }
+}
