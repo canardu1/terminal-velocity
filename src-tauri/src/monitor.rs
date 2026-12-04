@@ -237,10 +237,20 @@ use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 
-pub type Monitors = Arc<Mutex<HashMap<String, Child>>>;
+/// Tipo proprio (non alias): Tauri indicizza lo state per tipo e `ops::Tunnels`
+/// ha la stessa forma `Arc<Mutex<HashMap<String, Child>>>`.
+#[derive(Clone)]
+pub struct Monitors(Arc<Mutex<HashMap<String, Child>>>);
+
+impl std::ops::Deref for Monitors {
+    type Target = Mutex<HashMap<String, Child>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 pub fn new_monitors() -> Monitors {
-    Arc::new(Mutex::new(HashMap::new()))
+    Monitors(Arc::new(Mutex::new(HashMap::new())))
 }
 
 pub enum Event {
@@ -507,6 +517,13 @@ mod tests {
         assert_eq!(s.procs[0].cpu_pct, 50.0);
         assert_eq!(s.procs[0].rss_kb, 40);
         assert!(s.procs.iter().all(|p| p.pid != 3));
+    }
+
+    #[test]
+    fn monitors_state_type_distinct_from_tunnels() {
+        // Tauri indicizza lo state per tipo: due tipi uguali → panic all'avvio
+        use std::any::TypeId;
+        assert_ne!(TypeId::of::<Monitors>(), TypeId::of::<crate::ops::Tunnels>());
     }
 
     #[test]
