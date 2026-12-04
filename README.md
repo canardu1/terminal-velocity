@@ -8,6 +8,21 @@
 
 Native SSH/Plesk client for **macOS** (Apple Silicon), written in **Rust + Tauri 2**: a self-hosted alternative to Termius, with a retro amber-phosphor CRT theme.
 
+### Download
+
+Latest release: **[v0.3.0](https://github.com/canardu1/terminal-velocity/releases/latest)**. Unzip, drag `Terminal Velocity.app` into /Applications, and on first launch right click → Open.
+
+### What's new in v0.3.0: advanced performance monitor
+
+- The **Health** tab of the server panel is now a live, htop-style monitor in a terminal look, refreshed every 2 s
+- CPU with sparkline history, RAM + swap, network ↓/↑ per second, uptime and load average
+- Disks with usage bars and free space; anything above 85% is highlighted
+- Top 8 processes by CPU (per-core %, like htop) with RSS memory
+- A single persistent ssh connection per monitor, which ignores the host's port forwards and stops as soon as you leave the tab, close the panel or press Esc
+- Fix: password logins work again when the app is run from source (`cargo run` / `tauri dev`)
+
+Previous releases: v0.2.0 database browser with AI queries · v0.1.0 first release.
+
 ### Stack
 
 - **Rust backend**: `portable-pty`, the system `/usr/bin/ssh`, Keychain through `/usr/bin/security` (no prompt on every build), JSON store in `~/Library/Application Support/com.termilal.Termilal`
@@ -127,6 +142,21 @@ Termius encrypts its data locally (E2E), so hosts and passwords cannot be import
 ## Italiano
 
 Client SSH/Plesk nativo per **macOS** (Apple Silicon) scritto in **Rust + Tauri 2**: alternativa self-hosted a Termius, con tema retrò CRT "fosforo ambra".
+
+### Download
+
+Ultima release: **[v0.3.0](https://github.com/canardu1/terminal-velocity/releases/latest)**. Decomprimi, trascina `Terminal Velocity.app` in /Applicazioni e al primo avvio fai tasto destro → Apri.
+
+### Novità v0.3.0: monitor prestazioni avanzato
+
+- La scheda **Salute** del pannello server diventa un monitor live stile htop, con grafica da terminale, aggiornato ogni 2 s
+- CPU con storico a sparkline, RAM + swap, rete ↓/↑ al secondo, uptime e load average
+- Dischi con barre d'uso e spazio libero; tutto ciò che supera l'85% viene evidenziato
+- Top 8 processi per CPU (% per core come htop) con memoria RSS
+- Una sola connessione ssh persistente per monitor, che ignora i port forward dell'host e si ferma appena lasci la scheda, chiudi il pannello o premi Esc
+- Fix: il login con password funziona di nuovo quando l'app gira dai sorgenti (`cargo run` / `tauri dev`)
+
+Release precedenti: v0.2.0 database browser con query AI · v0.1.0 prima release.
 
 ### Stack
 
