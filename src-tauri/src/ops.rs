@@ -255,18 +255,19 @@ pub struct ExecOut {
     pub code: Option<u32>,
 }
 
-/// `ssh <opzioni host> <extra_opts> <hostname> sh -s` con askpass/Keychain se serve.
+/// `ssh <extra_opts> <opzioni host> <hostname> sh -s` con askpass/Keychain se serve.
+/// `extra_opts` vanno per primi: ssh usa il primo valore di ogni `-o`.
 /// Lo script da eseguire va scritto su stdin dal chiamante.
 pub fn ssh_command(host: &Host, extra_opts: &[&str]) -> Command {
     let mut args = pty::ssh_args_for(host);
     let host_arg = args.pop(); // l'hostname è l'ultimo argomento
     let mut cmd = Command::new("/usr/bin/ssh");
-    cmd.args(&args)
+    cmd.args(extra_opts)
+        .args(&args)
         .arg("-o")
         .arg("StrictHostKeyChecking=accept-new")
         .arg("-o")
-        .arg("ConnectTimeout=10")
-        .args(extra_opts);
+        .arg("ConnectTimeout=10");
     if let Some(h) = host_arg {
         cmd.arg(h);
     }
@@ -1046,5 +1047,20 @@ mod tests {
         assert!(opt < host, "{args:?}");
         assert_eq!(args.last().unwrap(), "sh -s");
         assert!(args.iter().any(|a| a == "ConnectTimeout=10"));
+    }
+
+    /// ssh usa il PRIMO valore di ogni -o: le opzioni extra devono precedere quelle dell'host.
+    #[test]
+    fn ssh_command_extra_opts_win_over_host_keepalive() {
+        let h: Host = serde_json::from_value(serde_json::json!({
+            "id": "t", "name": "t", "hostname": "example.invalid", "auth_method": "agent",
+            "keep_alive": true, "forwards": "L 8080:localhost:80"
+        }))
+        .unwrap();
+        let cmd = ssh_command(&h, &["-o", "ServerAliveInterval=10"]);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let ours = args.iter().position(|a| a == "ServerAliveInterval=10").unwrap();
+        let host = args.iter().position(|a| a == "ServerAliveInterval=30").unwrap();
+        assert!(ours < host, "{args:?}");
     }
 }

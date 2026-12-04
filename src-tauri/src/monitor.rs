@@ -7,7 +7,7 @@ use std::collections::HashMap;
 /// Ciclo remoto: è un contratto con `parse_block`.
 pub const REMOTE_SCRIPT: &str = r#"[ -r /proc/stat ] || { echo "@@ERR nolinux"; exit 3; }
 while :; do
-  echo "@@BEGIN"
+  echo "@@BEGIN" || exit 0
   echo "HOST $(hostname)"
   echo "NPROC $(nproc 2>/dev/null || echo 1)"
   awk '{print "UPTIME",$1}' /proc/uptime
@@ -18,11 +18,20 @@ while :; do
   df -P -k -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null | awk 'NR>1{m=$6;for(i=7;i<=NF;i++)m=m" "$i;print "DISK",$2,$4,$5,m}'
   echo "@@PS"
   cat /proc/[0-9]*/stat 2>/dev/null
-  echo "@@END"
+  echo "@@END" || exit 0
   sleep 2
 done
 "#;
 
+/// Opzioni ssh del monitor (precedono quelle dell'host): niente port forwarding
+/// dell'host su una connessione che resta aperta, e caduta rilevata in ~20s.
+pub const SSH_OPTS: &[&str] = &[
+    "-o", "ClearAllForwardings=yes",
+    "-o", "ServerAliveInterval=10",
+    "-o", "ServerAliveCountMax=2",
+];
+
+const ERR_NOLINUX: &str = "Monitor non supportato: serve un server Linux";
 const PAGE_KB: u64 = 4;
 const TOP_PROCS: usize = 8;
 
@@ -102,18 +111,24 @@ pub fn parse_block(lines: &[String]) -> Result<Raw, String> {
     let mut in_ps = false;
     for line in lines {
         let l = line.trim_end();
-        if l.starts_with("@@ERR") {
-            return Err("Monitor non supportato: serve un server Linux".into());
-        }
-        match l {
-            "@@BEGIN" | "@@END" => continue,
-            "@@PS" => {
-                in_ps = true;
-                continue;
+        // nella sezione processi i nomi (comm) possono contenere qualsiasi testo: niente marker lì
+        if !in_ps {
+            if l.starts_with("@@ERR") {
+                return Err(ERR_NOLINUX.into());
             }
-            _ => {}
+            match l {
+                "@@BEGIN" | "@@END" => continue,
+                "@@PS" => {
+                    in_ps = true;
+                    continue;
+                }
+                _ => {}
+            }
         }
         if in_ps {
+            if l == "@@END" {
+                continue;
+            }
             if let Some((pid, name, ticks, rss)) = parse_proc(l) {
                 r.procs.insert(pid, (name, ticks, rss));
             }
@@ -228,12 +243,55 @@ pub fn new_monitors() -> Monitors {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
-/// Avvia il monitor. Eventi: `monitor:{id}:sample` (Sample), `monitor:{id}:exit` (String).
-pub fn start(app: AppHandle, monitors: &Monitors, host: &Host) -> Result<String, String> {
-    let mut cmd = ops::ssh_command(
-        host,
-        &["-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"],
-    );
+pub enum Event {
+    Sample(Sample),
+    Fatal(String),
+}
+
+/// Macchina a stati sulle righe dello stream remoto. I marker contano solo nella
+/// posizione attesa: i nomi dei processi (sezione @@PS) possono contenere "@@…".
+pub struct StreamParser {
+    prev: Option<Raw>,
+    block: Option<Vec<String>>,
+    started: bool,
+}
+
+impl StreamParser {
+    pub fn new() -> Self {
+        Self { prev: None, block: None, started: false }
+    }
+
+    pub fn feed(&mut self, line: String) -> Option<Event> {
+        if !self.started && line.starts_with("@@ERR") {
+            return Some(Event::Fatal(ERR_NOLINUX.into()));
+        }
+        let Some(block) = self.block.as_mut() else {
+            if line == "@@BEGIN" {
+                self.block = Some(Vec::new());
+                self.started = true;
+            }
+            return None;
+        };
+        if line != "@@END" {
+            block.push(line);
+            return None;
+        }
+        let block = self.block.take().unwrap_or_default();
+        let cur = parse_block(&block).ok()?;
+        if cur.uptime <= 0.0 || cur.cpu_total == 0 {
+            return None; // blocco troncato/vuoto: non sostituisce il precedente
+        }
+        let ev = self.prev.as_ref().map(|p| Event::Sample(diff(p, &cur)));
+        self.prev = Some(cur);
+        ev
+    }
+}
+
+/// Avvia il monitor con l'id scelto dal client (che registra i listener PRIMA).
+/// Eventi: `monitor:{id}:sample` (Sample), `monitor:{id}:exit` (String).
+pub fn start(app: AppHandle, monitors: &Monitors, host: &Host, id: String) -> Result<(), String> {
+    uuid::Uuid::parse_str(&id).map_err(|_| "id monitor non valido".to_string())?;
+    let mut cmd = ops::ssh_command(host, SSH_OPTS);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("spawn ssh: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -242,7 +300,6 @@ pub fn start(app: AppHandle, monitors: &Monitors, host: &Host) -> Result<String,
     }
     let stdout = child.stdout.take().ok_or("stdout ssh mancante")?;
     let stderr = child.stderr.take().ok_or("stderr ssh mancante")?;
-    let id = uuid::Uuid::new_v4().to_string();
     monitors
         .lock()
         .map_err(|e| e.to_string())?
@@ -262,34 +319,24 @@ pub fn start(app: AppHandle, monitors: &Monitors, host: &Host) -> Result<String,
     };
 
     let monitors = monitors.clone();
-    let tid = id.clone();
     std::thread::spawn(move || {
-        let mut prev: Option<Raw> = None;
-        let mut block: Vec<String> = Vec::new();
+        let mut parser = StreamParser::new();
         let mut fatal: Option<String> = None;
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
-            if line.starts_with("@@ERR") {
-                fatal = parse_block(&[line]).err();
-                break;
-            }
-            if line == "@@BEGIN" {
-                block.clear();
-            }
-            let end = line == "@@END";
-            block.push(line);
-            if end {
-                if let Ok(cur) = parse_block(&block) {
-                    if let Some(p) = &prev {
-                        let _ = app.emit(&format!("monitor:{tid}:sample"), diff(p, &cur));
-                    }
-                    prev = Some(cur);
+            match parser.feed(line) {
+                Some(Event::Sample(s)) => {
+                    let _ = app.emit(&format!("monitor:{id}:sample"), s);
                 }
-                block.clear();
+                Some(Event::Fatal(m)) => {
+                    fatal = Some(m);
+                    break;
+                }
+                None => {}
             }
         }
         // fine stream: ripulisci e spiega perché
-        if let Some(mut c) = monitors.lock().ok().and_then(|mut m| m.remove(&tid)) {
+        if let Some(mut c) = monitors.lock().ok().and_then(|mut m| m.remove(&id)) {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -303,9 +350,9 @@ pub fn start(app: AppHandle, monitors: &Monitors, host: &Host) -> Result<String,
                 .map(String::from)
                 .unwrap_or_else(|| "Connessione chiusa".into())
         });
-        let _ = app.emit(&format!("monitor:{tid}:exit"), msg);
+        let _ = app.emit(&format!("monitor:{id}:exit"), msg);
     });
-    Ok(id)
+    Ok(())
 }
 
 pub fn stop(monitors: &Monitors, id: &str) {
@@ -460,6 +507,66 @@ mod tests {
         assert_eq!(s.procs[0].cpu_pct, 50.0);
         assert_eq!(s.procs[0].rss_kb, 40);
         assert!(s.procs.iter().all(|p| p.pid != 3));
+    }
+
+    #[test]
+    fn monitor_ssh_opts_clear_forwards() {
+        assert!(SSH_OPTS.contains(&"ClearAllForwardings=yes"));
+        assert!(SSH_OPTS.contains(&"ServerAliveInterval=10"));
+    }
+
+    fn debian_lines() -> Vec<String> {
+        include_str!("testdata/monitor_debian.txt").lines().map(String::from).collect()
+    }
+
+    fn feed_all(p: &mut StreamParser, lines: &[String]) -> Vec<Event> {
+        lines.iter().filter_map(|l| p.feed(l.clone())).collect()
+    }
+
+    #[test]
+    fn stream_emits_from_second_block() {
+        let mut p = StreamParser::new();
+        let ev = feed_all(&mut p, &debian_lines());
+        assert_eq!(ev.len(), 2, "3 blocchi → 2 campioni");
+        assert!(ev.iter().all(|e| matches!(e, Event::Sample(_))));
+    }
+
+    #[test]
+    fn stream_err_before_begin_is_fatal() {
+        let mut p = StreamParser::new();
+        match p.feed("@@ERR nolinux".into()) {
+            Some(Event::Fatal(m)) => assert!(m.contains("Linux")),
+            _ => panic!("atteso Fatal"),
+        }
+    }
+
+    #[test]
+    fn stream_ignores_spoofed_markers_in_ps() {
+        let evil = vec![ps_line(66, "x", 1, 1, 1), "@@ERR nolinux".into(), "@@BEGIN".into()];
+        let mut p = StreamParser::new();
+        let mut ev = feed_all(&mut p, &block(1000, 800, 0, 0, 100.0, &evil));
+        ev.extend(feed_all(&mut p, &block(2000, 1300, 0, 0, 102.0, &evil)));
+        assert_eq!(ev.len(), 1);
+        match &ev[0] {
+            Event::Sample(s) => {
+                assert_eq!(s.cpu_pct, 50.0);
+                assert!(s.procs.iter().any(|p| p.pid == 66));
+            }
+            Event::Fatal(m) => panic!("falso fatal: {m}"),
+        }
+    }
+
+    #[test]
+    fn stream_skips_empty_block() {
+        let mut p = StreamParser::new();
+        let mut ev = feed_all(&mut p, &block(1000, 800, 0, 0, 100.0, &[]));
+        ev.extend(feed_all(&mut p, &["@@BEGIN".into(), "@@END".into()]));
+        ev.extend(feed_all(&mut p, &block(2000, 1300, 0, 0, 102.0, &[])));
+        assert_eq!(ev.len(), 1);
+        match &ev[0] {
+            Event::Sample(s) => assert_eq!(s.cpu_pct, 50.0),
+            _ => panic!(),
+        }
     }
 
     /// Output vero di REMOTE_SCRIPT su Debian (container), 3 giri.

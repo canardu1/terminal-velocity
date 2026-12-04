@@ -1370,22 +1370,12 @@ async function monStart() {
   monHist = { cpu: [], rx: [], tx: [] };
   el.innerHTML = '<pre class="mon">Connessione al monitor…</pre>';
   srvSetStatus("Avvio monitor…", true);
-  let id;
-  try {
-    id = await invoke("monitor_start", { host: srvHost });
-  } catch (e) {
-    if (gen === monGen) monShowError(String(e));
-    return;
-  }
-  // nel frattempo l'utente può aver cambiato scheda/host/chiuso il pannello o riavviato
-  if (gen !== monGen) {
-    invoke("monitor_stop", { id }).catch(() => {});
-    return;
-  }
-  monId = id;
+  // id scelto qui e listener registrati PRIMA dell'avvio: un errore immediato di ssh non va perso
+  const id = crypto.randomUUID();
   const offs = await Promise.all([
     listen(`monitor:${id}:sample`, (ev) => {
       if (monId !== id) return;
+      if ($("#srvModal").classList.contains("hidden")) { monStop(); return; }
       const s = ev.payload;
       const push = (k, v) => { monHist[k].push(v); if (monHist[k].length > MON_HIST) monHist[k].shift(); };
       push("cpu", s.cpu_pct); push("rx", s.net_rx_bps); push("tx", s.net_tx_bps);
@@ -1398,8 +1388,18 @@ async function monStart() {
       monShowError(ev.payload);
     }),
   ]);
-  if (monId !== id) offs.forEach(f => f());
-  else monUnlisten = offs;
+  // nel frattempo l'utente può aver cambiato scheda/host/chiuso il pannello o riavviato
+  if (gen !== monGen) { offs.forEach(f => f()); return; }
+  monId = id;
+  monUnlisten = offs;
+  try {
+    await invoke("monitor_start", { host: srvHost, id });
+  } catch (e) {
+    if (monId === id) { monStop(); monShowError(String(e)); }
+    return;
+  }
+  // fermato durante l'avvio: monitor_stop è partito prima che il processo esistesse
+  if (monId !== id) { invoke("monitor_stop", { id }).catch(() => {}); return; }
   srvSetStatus("Raccolgo il primo campione…", true);
 }
 
@@ -1875,6 +1875,7 @@ document.addEventListener("keydown", (e) => {
   if (e.metaKey && e.key === "-") { e.preventDefault(); adjustFontSize(-1); }
   if (e.metaKey && e.key === "0") { e.preventDefault(); adjustFontSize(0); }
   if (e.key === "Escape") {
+    monStop();
     $$(".modal").forEach(m => m.classList.add("hidden"));
     $("#ctxMenu").classList.add("hidden");
     closePalette();

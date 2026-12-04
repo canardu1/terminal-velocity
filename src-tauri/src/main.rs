@@ -505,8 +505,9 @@ fn monitor_start(
     app: tauri::AppHandle,
     monitors: State<'_, Monitors>,
     host: Host,
-) -> Result<String, String> {
-    monitor::start(app, &monitors.inner(), &host)
+    id: String,
+) -> Result<(), String> {
+    monitor::start(app, &monitors.inner(), &host, id)
 }
 
 #[tauri::command]
