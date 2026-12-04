@@ -147,10 +147,10 @@ pub fn parse_block(lines: &[String]) -> Result<Raw, String> {
             }
             Some("NET") => {
                 let iface = it.next().unwrap_or("");
+                // formato: NET <iface> <rx_bytes> <tx_bytes>
                 if iface != "lo" {
-                    let f: Vec<&str> = it.collect();
-                    r.net_rx += num::<u64>(f.first().copied());
-                    r.net_tx += num::<u64>(f.get(8).copied());
+                    r.net_rx += num::<u64>(it.next());
+                    r.net_tx += num::<u64>(it.next());
                 }
             }
             Some("DISK") => {
@@ -362,8 +362,8 @@ mod tests {
             "MEM MemAvailable: 2000000".into(),
             "MEM SwapTotal: 1000000".into(),
             "MEM SwapFree: 800000".into(),
-            "NET lo 999999 0 0 0 0 0 0 0 999999 0".into(),
-            format!("NET eth0 {rx} 0 0 0 0 0 0 0 {tx} 0"),
+            "NET lo 999999 999999".into(),
+            format!("NET eth0 {rx} {tx}"),
             "DISK 52428800 7130317 86% /".into(),
             "DISK 1000 500 50% /mnt/My Disk".into(),
             "@@PS".into(),
@@ -460,5 +460,29 @@ mod tests {
         assert_eq!(s.procs[0].cpu_pct, 50.0);
         assert_eq!(s.procs[0].rss_kb, 40);
         assert!(s.procs.iter().all(|p| p.pid != 3));
+    }
+
+    /// Output vero di REMOTE_SCRIPT su Debian (container), 3 giri.
+    #[test]
+    fn parse_real_debian_output() {
+        let text = include_str!("testdata/monitor_debian.txt");
+        let blocks: Vec<Vec<String>> = text
+            .split("@@BEGIN\n")
+            .filter(|b| b.contains("@@END"))
+            .map(|b| b.lines().map(String::from).collect())
+            .collect();
+        assert!(blocks.len() >= 2);
+        let a = parse_block(&blocks[0]).unwrap();
+        let b = parse_block(&blocks[1]).unwrap();
+        assert_eq!(a.nproc, 2);
+        assert_eq!(a.mem_total_kb, 2006608);
+        assert_eq!(a.net_rx, 200);
+        assert_eq!(a.net_tx, 42);
+        assert!(!a.hostname.is_empty());
+        assert!(!a.disks.is_empty());
+        assert!(!a.procs.is_empty());
+        let s = diff(&a, &b);
+        assert!((0.0..=100.0).contains(&s.cpu_pct));
+        assert!(!s.procs.is_empty());
     }
 }

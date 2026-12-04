@@ -1273,7 +1273,7 @@ function srvAuto() {
   clearInterval(srvTimer);
   srvTimer = null;
   if ($("#srvModal").classList.contains("hidden")) return;
-  if (["health", "services"].includes(srvTab)) {
+  if (srvTab === "services") {
     srvTimer = setInterval(() => {
       if ($("#srvModal").classList.contains("hidden")) {
         clearInterval(srvTimer);
@@ -1294,6 +1294,7 @@ function sftpStatusEl(el) {
 const srvSetStatus = sftpStatusEl($("#srvStatus"));
 
 async function openServerPanel(host) {
+  monStop();
   srvHost = host;
   $("#srvHostName").textContent = host.name || host.hostname;
   $("#srvModal").classList.remove("hidden");
@@ -1303,7 +1304,7 @@ async function openServerPanel(host) {
 
 function srvLoad() {
   switch (srvTab) {
-    case "health": srvHealth(); break;
+    case "health": monStart(); break;
     case "services": srvServices(); break;
     case "fail2ban": srvFail2ban(); break;
     case "domains": srvDomainsLoad(); break;
@@ -1313,6 +1314,7 @@ function srvLoad() {
 }
 
 $$(".srv-tab").forEach(b => b.addEventListener("click", () => {
+  monStop();
   $$(".srv-tab").forEach(x => x.classList.remove("active"));
   b.classList.add("active");
   srvTab = b.dataset.tab;
@@ -1323,6 +1325,7 @@ $$(".srv-tab").forEach(b => b.addEventListener("click", () => {
 }));
 $("#srvRefresh").addEventListener("click", srvLoad);
 $("#srvClose").addEventListener("click", () => {
+  monStop();
   $("#srvModal").classList.add("hidden");
   clearInterval(srvTimer);
 });
@@ -1344,25 +1347,67 @@ async function srvPower(action) {
 $("#srvReboot").addEventListener("click", () => srvPower("reboot"));
 $("#srvPowerOff").addEventListener("click", () => srvPower("poweroff"));
 
-async function srvHealth() {
+// Monitor in tempo reale (scheda Salute): una connessione ssh persistente, un campione ogni 2s
+const MON_HIST = 60;
+let monId = null;
+let monGen = 0; // ogni start/stop invalida gli avvii ancora in corso
+let monUnlisten = [];
+let monHist = { cpu: [], rx: [], tx: [] };
+
+function monStop() {
+  const id = monId;
+  monId = null;
+  monGen++;
+  monUnlisten.forEach(f => f());
+  monUnlisten = [];
+  if (id) invoke("monitor_stop", { id }).catch(() => {});
+}
+
+async function monStart() {
+  monStop();
+  const gen = monGen;
   const el = $("#srv-health");
-  srvSetStatus("Raccolgo metriche…", true);
+  monHist = { cpu: [], rx: [], tx: [] };
+  el.innerHTML = '<pre class="mon">Connessione al monitor…</pre>';
+  srvSetStatus("Avvio monitor…", true);
+  let id;
   try {
-    const h = await invoke("server_health", { host: srvHost });
-    const loadPct = Math.min(100, Math.round((h.load[0] / Math.max(1, h.nproc)) * 100));
-    const memPct = h.mem_total_mb ? Math.round((h.mem_used_mb / h.mem_total_mb) * 100) : 0;
-    const bar = (pct) => `<div class="srv-bar${pct > 85 ? " hot" : ""}"><i style="width:${pct}%"></i></div>`;
-    el.innerHTML = `
-      <div class="srv-grid">
-        <div class="srv-metric"><div class="lbl">Host</div><div class="val" style="font-size:14px">${escapeHtml(h.hostname)}</div><div class="sub2">up ${escapeHtml(h.uptime)}</div></div>
-        <div class="srv-metric"><div class="lbl">Load 1/5/15 (${h.nproc} core)</div><div class="val">${h.load.map(x => x.toFixed(2)).join(" · ")}</div>${bar(loadPct)}<div class="sub2">${loadPct}% del carico</div></div>
-        <div class="srv-metric"><div class="lbl">RAM</div><div class="val">${memPct}%</div>${bar(memPct)}<div class="sub2">${h.mem_used_mb}M / ${h.mem_total_mb}M (disp. ${h.mem_avail_mb}M)</div></div>
-        <div class="srv-metric"><div class="lbl">Dischi</div>
-          ${h.disks.map(d => `<div class="sub2" style="display:flex;justify-content:space-between"><span>${escapeHtml(d.mount)}</span><span>${d.used_pct}% di ${escapeHtml(d.size)} (liberi ${escapeHtml(d.avail)})</span></div>${bar(d.used_pct)}`).join("")}
-        </div>
-      </div>`;
-    srvSetStatus("");
-  } catch (e) { srvSetStatus("Errore: " + e, false, true); }
+    id = await invoke("monitor_start", { host: srvHost });
+  } catch (e) {
+    if (gen === monGen) monShowError(String(e));
+    return;
+  }
+  // nel frattempo l'utente può aver cambiato scheda/host/chiuso il pannello o riavviato
+  if (gen !== monGen) {
+    invoke("monitor_stop", { id }).catch(() => {});
+    return;
+  }
+  monId = id;
+  const offs = await Promise.all([
+    listen(`monitor:${id}:sample`, (ev) => {
+      if (monId !== id) return;
+      const s = ev.payload;
+      const push = (k, v) => { monHist[k].push(v); if (monHist[k].length > MON_HIST) monHist[k].shift(); };
+      push("cpu", s.cpu_pct); push("rx", s.net_rx_bps); push("tx", s.net_tx_bps);
+      el.innerHTML = `<pre class="mon">${TVMonitor.render(s, monHist)}</pre>`;
+      srvSetStatus("");
+    }),
+    listen(`monitor:${id}:exit`, (ev) => {
+      if (monId !== id) return;
+      monStop();
+      monShowError(ev.payload);
+    }),
+  ]);
+  if (monId !== id) offs.forEach(f => f());
+  else monUnlisten = offs;
+  srvSetStatus("Raccolgo il primo campione…", true);
+}
+
+function monShowError(msg) {
+  srvSetStatus("Monitor: " + msg, false, true);
+  const el = $("#srv-health");
+  el.innerHTML = `<div class="section-title">${escapeHtml(msg)}</div><button class="btn small" id="monRetry">Riconnetti</button>`;
+  $("#monRetry").addEventListener("click", monStart);
 }
 
 async function srvServices() {

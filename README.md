@@ -34,7 +34,7 @@ Client SSH/Plesk nativo per **macOS** (Apple Silicon) scritto in **Rust + Tauri 
 
 ### Pannello server (via SSH, zero API)
 Tasto destro sull'host → *Pannello server…*, o bottone ▣ nella tabbar:
-- **Salute**: uptime, load, RAM, dischi — con auto-refresh ogni 15s
+- **Salute**: monitor in tempo reale stile htop (CPU, RAM, rete, dischi, top processi) su una sola connessione ssh, aggiornato ogni 2s
 - **Servizi**: stato nginx/apache/php-fpm/mariadb/postfix/fail2ban + restart con un click
 - **Fail2ban**: lista jail e IP bannati + unban con un click
 - **Domini**: lista domini Plesk con stato + **Let's Encrypt** per dominio + creazione subscription (dominio, piano, utente, password)
